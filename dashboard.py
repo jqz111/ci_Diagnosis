@@ -1,11 +1,13 @@
 """从项目根目录运行 python -m streamlit run dashboard.py。"""
 from html import escape
 import sqlite3
+from urllib.parse import urlsplit
 
 import altair as alt
 import streamlit as st
 
 from app import database as db
+from app import agent
 from app.analytics import FAILED, distribution, summary, trend
 from app.collector import collect
 from app.github_client import fetch_runs, parse_repo
@@ -14,18 +16,40 @@ from app.diagnosis import diagnose
 
 st.set_page_config(page_title="Agentic CI · 运行分析", page_icon="🔎", layout="wide")
 st.html("""<style>
-.stMainBlockContainer {max-width:1440px;padding-top:3.5rem;padding-bottom:3rem}
-.brand {font:700 24px 'Segoe UI',sans-serif;letter-spacing:-.6px}
-.brand span {color:#67c8ff;margin-right:10px}
-.brand small {font-size:15px;color:#9db1ca;margin-left:16px;font-weight:400}
-.pipeline {display:flex;gap:3px;margin:0 0 8px;height:14px}
-.pipeline i {flex:1;border-radius:2px;background:#62748b}
-.pipeline i.ok {background:#47d4b0}
-.pipeline i.fail {background:#ff808c}
-.step {display:flex;align-items:baseline;gap:10px;padding:7px 0;font-size:14px;
-       overflow-wrap:anywhere;border-bottom:1px solid #23324a}
-.step b {flex:none;font-size:12px}
-div[data-testid="stMetricValue"] {font-variant-numeric:tabular-nums;font-weight:600}
+.stMain,.stAppHeader {background:#f4f7fc}
+.stMainBlockContainer {max-width:1440px;padding:4rem 4% 3rem}
+.stMain {font-family:"Segoe UI","Microsoft YaHei",sans-serif;color:#172943}
+.stMain [data-testid="stVerticalBlockBorderWrapper"] {background:white}
+.stMain [data-testid="stVerticalBlock"][class*="st-key-panel"] {
+  background:white;border:1px solid #d7e1ef;border-radius:16px;padding:20px}
+.brand {display:flex;align-items:center;gap:10px;font:700 24px 'Segoe UI',sans-serif}
+.brand i {display:flex;align-items:center;justify-content:center;gap:3px;
+          width:36px;height:36px;background:#2456cf;border-radius:10px}
+.brand i b {width:4px;height:12px;background:white;border-radius:2px}
+.brand i b:nth-child(2) {height:22px}
+.brand i b:last-child {height:16px}
+.brand small {font-size:15px;color:#425977;border-left:1px solid #c6d3e5;padding-left:12px;font-weight:500}
+.pipeline {display:flex;gap:min(3px,0.15%);height:13px}
+.pipeline i {flex:1;min-width:0;border-radius:2px;background:#8796ad}
+.pipeline i.ok {background:#149778}
+.pipeline i.fail {background:#d4394a;transform:scaleY(1.4)}
+.step {display:flex;align-items:baseline;gap:10px;padding:9px 6px;font-size:14px;
+       overflow-wrap:anywhere;border-bottom:1px solid #e3eaf3}
+.step.fail {background:#fff0f0;border-left:3px solid #cc3045;color:#992138}
+.step b {flex:none;font-size:13px}
+.stMain [data-testid="stCaptionContainer"],
+.stMain [data-testid="stCaptionContainer"] p {color:#435774!important;opacity:1!important}
+.legend {display:flex;flex-wrap:wrap;gap:16px;color:#435774;font-size:14px}
+.legend .good {color:#076d55}
+.legend .bad {color:#b11e38}
+.stMain [data-testid="stMetricValue"] {font-variant-numeric:tabular-nums;font-weight:650}
+.st-key-panelSummary [data-testid="stColumn"]:nth-child(2) [data-testid="stMetricValue"] {color:#087658}
+.st-key-panelSummary [data-testid="stColumn"]:nth-child(3) [data-testid="stMetricValue"] {color:#bc2941}
+@media(max-width:640px){
+ .stMainBlockContainer {padding-inline:14px}
+ .st-key-panelSummary [data-testid="stColumn"] {min-width:42%;width:42%;flex:1 1 42%}
+ .stMain [data-testid="stVerticalBlock"][class*="st-key-panel"] {padding:13px}
+}
 </style>""")
 
 
@@ -35,16 +59,24 @@ def elapsed(seconds):
 
 def status(result):
     if result in FAILED:
-        return "fail", "#ff808c", "失败"
+        return "fail", "#b11e38", "失败"
     if result == "success":
-        return "ok", "#47d4b0", "成功"
-    return "", "#9db1ca", {"cancelled": "取消", "skipped": "跳过",
+        return "ok", "#076d55", "成功"
+    return "", "#495e79", {"cancelled": "取消", "skipped": "跳过",
                            "in_progress": "执行中", "queued": "排队中"}.get(result, result)
+
+
+def chart(plot):
+    styled = (plot.properties(height=175, background="transparent")
+              .configure_axis(labelColor="#415771", labelFontSize=12,
+                              gridColor="#e5ecf5", domain=False, ticks=False, labelPadding=8)
+              .configure_view(stroke=None))
+    st.altair_chart(styled, width="stretch", theme=None)
 
 
 def overview(rows):
     stats = summary(rows)
-    with st.container(border=True):
+    with st.container(key="panelSummary"):
         a, b, c, d = st.columns(4)
         a.metric("运行次数", len(rows))
         b.metric("成功率", "—" if stats["rate"] is None else f"{stats['rate']:.1%}",
@@ -57,35 +89,66 @@ def overview(rows):
             title = escape(f"{r['name']} · {label} · {r['created']}")
             segments.append(f'<i class="{kind}" title="{title}"></i>')
         st.html('<div class="pipeline">' + "".join(segments) + "</div>")
-        st.caption(f"从早到晚　 :green[成功 {stats['success']}]　 :red[失败 {stats['failed']}]　"
-                   f"其他 {len(rows) - stats['success'] - stats['failed']}")
+        st.html(f"""<div class="legend">从早到晚
+            <span class="good">成功 {stats['success']}</span>
+            <span class="bad">失败 {stats['failed']}</span>
+            <span>其他 {len(rows) - stats['success'] - stats['failed']}</span></div>""")
 
     left, right = st.columns([3, 2])
-    with left.container(border=True):
-        st.markdown("**成功率趋势**　:grey[每点最多统计最近 10 次明确结果]")
+    with left.container(key="panelTrend"):
+        st.markdown("**成功率趋势**　最近 10 次滚动统计")
         points = trend(rows)
         if points:
             line = alt.Chart(alt.Data(values=points)).mark_line(
-                color="#67c8ff", strokeWidth=3, point=len(points) < 60
+                color="#2456cf", strokeWidth=3, point=len(points) < 60
             ).encode(
-                x=alt.X("序号:Q", title=None, axis=alt.Axis(tickMinStep=1)),
+                x=alt.X("序号:Q", title=None, axis=alt.Axis(tickMinStep=1, grid=False)),
                 y=alt.Y("成功率:Q", title=None, scale=alt.Scale(domain=[0, 1]),
                         axis=alt.Axis(format=".0%", tickCount=5)),
                 tooltip=["工作流:N", "时间:N", "样本:Q", alt.Tooltip("成功率:Q", format=".1%")])
-            st.altair_chart(line.properties(height=175), width="stretch")
+            chart(line)
         else:
             st.info("暂无成功或失败结果。")
-    with right.container(border=True):
-        st.markdown("**耗时分布**　:grey[运行次数]")
+    with right.container(key="panelTiming"):
+        st.markdown("**耗时分布**　运行次数")
         bars = alt.Chart(alt.Data(values=distribution(rows))).mark_bar(
-            color="#47d4b0", cornerRadiusTopLeft=4, cornerRadiusTopRight=4
+            color="#12826f", cornerRadiusTopLeft=5, cornerRadiusTopRight=5
         ).encode(x=alt.X("耗时:N", sort=None, title=None, axis=alt.Axis(labelAngle=0)),
                  y=alt.Y("次数:Q", title=None, axis=alt.Axis(tickMinStep=1)),
                  tooltip=["耗时:N", "次数:Q"])
-        st.altair_chart(bars.properties(height=175), width="stretch")
+        chart(bars)
 
 
-def diagnosis_panel(repo, job):
+def ai_panel(repo, row, job, result, excerpt, key):
+    st.markdown("**AI 诊断助手**")
+    try:
+        url, model = agent.settings()
+    except ValueError as exc:
+        st.caption(str(exc))
+        return
+    packet = agent.prepare(row, job, result, excerpt, db.history(repo))
+    st.caption(f"{model} · {urlsplit(url).hostname} · 最多 2 次请求，可能产生费用")
+    with st.expander("预览将发送的证据"):
+        st.json(packet)
+        st.caption("H1 仅在模型请求历史时发送。请检查是否仍有敏感信息。")
+    cache = key + ":report"
+    if st.button("发送证据并生成报告", key=key + ":ask", type="primary", width="stretch"):
+        try:
+            with st.spinner("正在分析失败证据…"):
+                st.session_state[cache] = (packet, agent.analyze(packet))
+        except RuntimeError as exc:
+            st.warning(str(exc))
+    if cache in st.session_state and st.session_state[cache][0] == packet:
+        fields, refs = st.session_state[cache][1]
+        for label, value in fields.items():
+            st.markdown(f"**{label}**")
+            st.text(value)
+        with st.expander("核对报告依据"):
+            for ref, value in refs.items():
+                st.text(f"{ref}  {value}")
+
+
+def diagnosis_panel(repo, row, job):
     key = f"diagnosis:{repo}:{job['id']}"
     if st.button("读取日志并分类", key=key, width="stretch"):
         output = []
@@ -107,6 +170,8 @@ def diagnosis_panel(repo, job):
     if cached and not pasted.strip():
         with st.expander("查看日志摘录与读取状态", expanded=result.category == "证据不足"):
             st.code("\n".join(cached[1]), language=None, wrap_lines=True)
+    excerpt = pasted.splitlines() if pasted.strip() else (cached[1] if cached else [])
+    ai_panel(repo, row, job, result, excerpt, key)
 
 
 def details(repo, row):
@@ -132,18 +197,19 @@ def details(repo, row):
         with st.expander(f"{status(job['result'])[2]} · {job['name']}",
                          expanded=job["result"] in FAILED or len(jobs) == 1):
             if job["result"] in FAILED:
-                diagnosis_panel(repo, job)
+                diagnosis_panel(repo, row, job)
             if not job["steps"]:
                 st.caption("GitHub 未返回步骤。")
             for step in job["steps"]:
-                _, color, label = status(step["result"])
-                st.html(f'<div class="step"><b style="color:{color}">{step["number"]} '
+                kind, color, label = status(step["result"])
+                st.html(f'<div class="step {kind}"><b style="color:{color}">{step["number"]} '
                         f'{escape(label)}</b>{escape(step["name"])}</div>')
 
 
 def dashboard():
     brand, picker, sync = st.columns([4, 4, 1.6], vertical_alignment="center")
-    brand.html('<div class="brand"><span>⑂</span>Agentic CI<small>运行分析</small></div>')
+    brand.html("""<div class="brand"><i aria-hidden="true"><b></b><b></b><b></b></i>
+                  Agentic CI<small>运行分析</small></div>""")
     repo = picker.selectbox("选择或输入仓库", db.repositories() or ["psf/requests"],
                             accept_new_options=True, label_visibility="collapsed",
                             placeholder="输入 owner/repo 或 GitHub 地址")
@@ -179,8 +245,8 @@ def dashboard():
     info.caption(f"本地记录　{rows[-1]['created'][:10]} 至 {rows[0]['created'][:10]} · UTC")
     overview(rows)
     history, detail = st.columns([3, 2])
-    with history.container(border=True):
-        st.markdown("**运行记录**　:grey[选择一行查看任务]")
+    with history.container(key="panelHistory"):
+        st.markdown("**运行记录**　选择一行查看任务")
         failed_only = st.checkbox("只看失败记录")
         visible = [r for r in rows if not failed_only or r["result"] in FAILED]
         if not visible:
@@ -193,7 +259,7 @@ def dashboard():
                              width="stretch", height=min(420, 39 + len(table) * 35))
         default = next((r for r in visible if r["result"] in FAILED), visible[0])
         chosen = visible[event.selection.rows[0]] if event.selection.rows else default
-    with detail.container(border=True):
+    with detail.container(key="panelDetails"):
         details(repo, chosen)
 
 
