@@ -33,7 +33,7 @@ def evidence(repo, job_id):
         print(f"  检查注释不可用，{exc}")
 
 
-def inspect_run(repo, run_id, attempt, logs=False):
+def refresh_jobs(repo, run_id, attempt):
     jobs = github.fetch_jobs(repo, run_id, attempt)
     snapshot = []
     for job in jobs:
@@ -45,7 +45,12 @@ def inspect_run(repo, run_id, attempt, logs=False):
                        "result": s.get("conclusion") or s["status"]} for s in steps],
         })
     save_jobs(repo, run_id, attempt, snapshot)
-    print(f"{repo}  运行 {run_id}  第 {attempt} 次尝试  共 {len(jobs)} 个任务")
+    return snapshot
+
+
+def inspect_run(repo, run_id, attempt, logs=False):
+    snapshot = refresh_jobs(repo, run_id, attempt)
+    print(f"{repo}  运行 {run_id}  第 {attempt} 次尝试  共 {len(snapshot)} 个任务")
     failed = {"failure", "timed_out", "startup_failure"}
     for job in snapshot:
         print(f"\n[{job['result']}] {clean(job['name'])}")

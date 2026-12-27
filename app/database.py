@@ -7,6 +7,36 @@ from pathlib import Path
 DEFAULT_DB = Path(__file__).resolve().parents[1] / "data" / "ci.sqlite3"
 
 
+def read_rows(table, query, params=(), path=DEFAULT_DB):
+    if not path.exists():
+        return []
+    with closing(sqlite3.connect(path)) as db:
+        db.row_factory = sqlite3.Row
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                          (table,)).fetchone():
+            return []
+        return [dict(row) for row in db.execute(query, params)]
+
+
+def repositories(path=DEFAULT_DB):
+    return [r["repo"] for r in read_rows(
+        "runs", "SELECT repo FROM runs GROUP BY repo ORDER BY MAX(created) DESC", path=path)]
+
+
+def history(repo, path=DEFAULT_DB):
+    return read_rows("runs", """
+        SELECT * FROM runs WHERE repo=?
+        ORDER BY created DESC, id DESC, attempt DESC LIMIT 500
+    """, (repo,), path)
+
+
+def load_jobs(repo, run_id, attempt, path=DEFAULT_DB):
+    rows = read_rows("job_snapshots", """
+        SELECT jobs FROM job_snapshots WHERE repo=? AND run_id=? AND attempt=?
+    """, (repo, run_id, attempt), path)
+    return json.loads(rows[0]["jobs"]) if rows else None
+
+
 def save_jobs(repo, run_id, attempt, jobs, path=DEFAULT_DB):
     """每次尝试保存一份任务快照，不保存原始日志。"""
     path.parent.mkdir(parents=True, exist_ok=True)
