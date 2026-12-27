@@ -8,6 +8,8 @@ import streamlit as st
 
 from app import database as db
 from app import agent
+from app.forecast import forecasts, example, MINIMUM
+from app.repair import repair
 from app.analytics import FAILED, distribution, summary, trend
 from app.collector import collect
 from app.github_client import fetch_runs, parse_repo
@@ -206,6 +208,75 @@ def details(repo, row):
                         f'{escape(label)}</b>{escape(step["name"])}</div>')
 
 
+def prediction_view(repo):
+    with st.container(key="panelForecast"):
+        st.markdown("### 下一次运行的失败风险")
+        st.caption("按工作流统计最近 30 次有明确结果的首次尝试，排除取消、重跑和缺少结束时间的记录。")
+        demo = st.toggle("查看独立演示样本", value=False)
+        if demo:
+            st.warning("以下为合成数据，仅展示计算方式，与当前仓库无关。")
+            rows = list(example())
+        else:
+            if st.button("同步最近 100 次用于预测"):
+                try:
+                    db.save_runs(repo, collect(fetch_runs(repo, 100)))
+                except RuntimeError as exc:
+                    st.warning(str(exc))
+            rows = db.history(repo)
+        predictions = forecasts(rows)
+        if not predictions or any(r["risk"] is None for r in predictions):
+            st.info(f"每个工作流至少需要 {MINIMUM} 次有效记录。同步可补齐旧记录缺少的结束时间。")
+        for item in predictions:
+            name, bar, score = st.columns([3, 4, 2], vertical_alignment="center")
+            name.text(item["name"])
+            n, risk = item["count"], item["risk"]
+            if risk is None:
+                bar.caption(f"有效记录 {n} / {MINIMUM}，样本不足")
+                score.caption("暂无预测")
+                continue
+            bar.progress(risk, text=f"预计失败 {risk:.1%}　·　最近 {n} 次中失败 {item['failed']} 次")
+            score.caption(f"回测 {item['backtests']} 次　Brier {item['brier']:.3f}"
+                          if item["backtests"] else "尚无可回测记录")
+        with st.expander("如何解读概率和回测分数"):
+            st.write("估算值为（失败数 + 0.5）÷（样本数 + 1）。它反映近期历史，不分析代码变更。"
+                     "回测时只用目标运行创建前已经结束的记录。Brier 分数是概率和实际结果的平均平方差，"
+                     "取值 0 到 1，越低越好。")
+
+
+def repair_view():
+    with st.container(key="panelRepair"):
+        st.markdown("### Python 格式自动修复")
+        st.write("适用于格式检查失败。仅在本机处理输入文件，不执行源码，也不会修改仓库。")
+        upload = st.file_uploader("上传 UTF-8 Python 文件，最大 256 KiB", type=["py"])
+        path = st.text_input("仓库内的文件路径", value=upload.name if upload else "example.py")
+        source = (upload.getvalue() if upload else
+                  st.text_area("或粘贴源码，可直接使用下面的示例", "def add(a,b):\n    return a+b\n",
+                               height=140, max_chars=262144).encode())
+        if st.button("自动修复并验证", type="primary"):
+            try:
+                with st.spinner("正在格式化并核对语法树…"):
+                    fixed, patch = repair(path, source)
+                st.session_state["fix"] = (path, source, fixed, patch)
+            except ValueError as exc:
+                st.session_state.pop("fix", None)
+                st.error(str(exc))
+        result = st.session_state.get("fix")
+        if not result or result[:2] != (path, source):
+            return
+        fixed, patch = result[2:]
+        if not patch:
+            st.success("当前文件已符合 Ruff 默认格式，无需修复。")
+            return
+        st.success("语法检查通过，修复前后语法树一致，二次格式化无变化。")
+        st.code(patch, language="diff")
+        file, diff = st.columns(2)
+        file.download_button("下载修复后的文件", fixed, file_name=path.split("/")[-1],
+                             on_click="ignore", width="stretch")
+        diff.download_button("下载 Git 补丁", patch.encode(), file_name="format.patch",
+                             on_click="ignore", width="stretch")
+        st.caption("请先核对差异。上述检查不包含仓库测试，项目自定义格式规则可能不同。")
+
+
 def dashboard():
     brand, picker, sync = st.columns([4, 4, 1.6], vertical_alignment="center")
     brand.html("""<div class="brand"><i aria-hidden="true"><b></b><b></b><b></b></i>
@@ -229,6 +300,16 @@ def dashboard():
                     st.warning("GitHub 未返回运行记录，已有的本地数据会保留。")
         except RuntimeError as exc:
             st.warning(str(exc))
+    runs, forecast, fixes = st.tabs(["运行分析", "失败预测", "自动修复"])
+    with runs:
+        runs_view(repo)
+    with forecast:
+        prediction_view(repo)
+    with fixes:
+        repair_view()
+
+
+def runs_view(repo):
     rows = db.history(repo)
     if not rows:
         st.info("暂无本地数据。点击「同步最新 50 次」获取公开仓库的运行记录。")

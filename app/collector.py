@@ -24,6 +24,7 @@ def collect(runs: list[dict]) -> list[dict]:
             "result": result,
             "seconds": duration(run),
             "created": run["created_at"],
+            "finished": run.get("updated_at") if run["status"] == "completed" else None,
         })
     return rows
 

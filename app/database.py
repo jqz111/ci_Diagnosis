@@ -61,10 +61,13 @@ def save_runs(repo: str, rows: list[dict], path: Path = DEFAULT_DB) -> None:
                 PRIMARY KEY (repo, id, attempt)
             )
         """)
+        if "finished" not in {col[1] for col in db.execute("PRAGMA table_info(runs)")}:
+            db.execute("ALTER TABLE runs ADD COLUMN finished TEXT")
         # 同一次尝试可以从 queued 变成 success，重新运行则保留新的一条记录。
         db.executemany("""
-            INSERT INTO runs (repo, id, attempt, name, result, seconds, created)
-            VALUES (:repo, :id, :attempt, :name, :result, :seconds, :created)
+            INSERT INTO runs (repo, id, attempt, name, result, seconds, created, finished)
+            VALUES (:repo, :id, :attempt, :name, :result, :seconds, :created, :finished)
             ON CONFLICT(repo, id, attempt) DO UPDATE SET
-                result = excluded.result, seconds = excluded.seconds, name = excluded.name
-        """, (dict(row, repo=repo) for row in rows))
+                result = excluded.result, seconds = excluded.seconds, name = excluded.name,
+                finished = excluded.finished
+        """, (dict(row, repo=repo, finished=row.get("finished")) for row in rows))
