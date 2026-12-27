@@ -9,7 +9,8 @@ from app import database as db
 from app.analytics import FAILED, distribution, summary, trend
 from app.collector import collect
 from app.github_client import fetch_runs, parse_repo
-from app.inspect_run import refresh_jobs
+from app.inspect_run import refresh_jobs, evidence
+from app.diagnosis import diagnose
 
 st.set_page_config(page_title="Agentic CI · 运行分析", page_icon="🔎", layout="wide")
 st.html("""<style>
@@ -84,6 +85,30 @@ def overview(rows):
         st.altair_chart(bars.properties(height=175), width="stretch")
 
 
+def diagnosis_panel(repo, job):
+    key = f"diagnosis:{repo}:{job['id']}"
+    if st.button("读取日志并分类", key=key, width="stretch"):
+        output = []
+        with st.spinner("正在查询失败任务…"):
+            log, annotations = evidence(repo, job["id"], output.append)
+        st.session_state[key + ":result"] = (diagnose(job, log, annotations), output)
+    cached = st.session_state.get(key + ":result")
+    result = cached[0] if cached else diagnose(job)
+    with st.expander("粘贴日志片段进行本地分析"):
+        pasted = st.text_area("请先移除敏感信息，清空后恢复 GitHub 结果",
+                              max_chars=65536, key=key + ":paste")
+    if pasted.strip():
+        result = diagnose(job, pasted, source="手动输入")
+        st.caption("当前使用手动输入的日志片段")
+    st.markdown(f"**规则分类 · {result.category}**")
+    st.caption(result.source)
+    st.code(result.evidence, language=None, wrap_lines=True)
+    st.write(result.advice)
+    if cached and not pasted.strip():
+        with st.expander("查看日志摘录与读取状态", expanded=result.category == "证据不足"):
+            st.code("\n".join(cached[1]), language=None, wrap_lines=True)
+
+
 def details(repo, row):
     args = repo, row["id"], row["attempt"]
     st.markdown("**任务与步骤**")
@@ -106,6 +131,8 @@ def details(repo, row):
     for job in sorted(jobs, key=lambda j: j["result"] not in FAILED):
         with st.expander(f"{status(job['result'])[2]} · {job['name']}",
                          expanded=job["result"] in FAILED or len(jobs) == 1):
+            if job["result"] in FAILED:
+                diagnosis_panel(repo, job)
             if not job["steps"]:
                 st.caption("GitHub 未返回步骤。")
             for step in job["steps"]:
