@@ -1,0 +1,61 @@
+import re
+
+from . import github_client as github
+from .database import save_jobs
+
+
+def clean(text):
+    text = re.sub(r"\x1b\[[0-9;]*m", "", str(text))
+    return "".join(c if c.isprintable() else " " for c in text)[:350]
+
+
+def evidence(repo, job_id):
+    try:
+        log = github.fetch_log(repo, job_id)
+        lines = [clean(line) for line in log.splitlines() if line.strip()]
+        errors = [line for line in lines if re.search(r"error|failed|fatal|exception", line, re.I)]
+        if lines:
+            print("  日志匹配行" if errors else "  日志末尾")
+            for line in (errors or lines)[-8:]:
+                print("    " + line)
+            return
+        print("  日志为空。")
+    except RuntimeError as exc:
+        print(f"  日志不可用，{exc}")
+
+    try:
+        notes = github.fetch_annotations(repo, job_id)
+        if not notes:
+            print("  没有公开检查注释。")
+        for note in notes:
+            print("  检查注释", clean(note.get("path", "")), clean(note.get("message", "")))
+    except RuntimeError as exc:
+        print(f"  检查注释不可用，{exc}")
+
+
+def inspect_run(repo, run_id, attempt, logs=False):
+    jobs = github.fetch_jobs(repo, run_id, attempt)
+    snapshot = []
+    for job in jobs:
+        steps = job.get("steps") or []
+        snapshot.append({
+            "id": job["id"], "name": job["name"],
+            "result": job.get("conclusion") or job["status"],
+            "steps": [{"number": s["number"], "name": s["name"],
+                       "result": s.get("conclusion") or s["status"]} for s in steps],
+        })
+    save_jobs(repo, run_id, attempt, snapshot)
+    print(f"{repo}  运行 {run_id}  第 {attempt} 次尝试  共 {len(jobs)} 个任务")
+    failed = {"failure", "timed_out", "startup_failure"}
+    for job in snapshot:
+        print(f"\n[{job['result']}] {clean(job['name'])}")
+        print(f"https://github.com/{repo}/actions/runs/{run_id}/job/{job['id']}")
+        for step in job["steps"]:
+            mark = ">" if step["result"] in failed else " "
+            print(f" {mark} {step['number']:2}  {step['result']:<12} {clean(step['name'])}")
+        if job["result"] in failed:
+            if not any(s["result"] in failed for s in job["steps"]):
+                print("  GitHub 未标明失败步骤。")
+            if logs:
+                evidence(repo, job["id"])
+    print("\n任务和步骤已保存到 data/ci.sqlite3")
